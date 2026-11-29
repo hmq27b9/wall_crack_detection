@@ -16,6 +16,7 @@ class ImageModel:
         self.path: str | None = None
         self.image_bgr: np.ndarray | None = None
         self.result: DetectionResult | None = None
+        self.ref_corners: list | None = None   # 4 perspective reference points (original image px)
 
     @property
     def has_image(self) -> bool:
@@ -25,10 +26,20 @@ class ImageModel:
         img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             raise ValueError(f"Could not read image: {path}")
-        self.path, self.image_bgr, self.result = path, img, None
+        self.path, self.image_bgr, self.result, self.ref_corners = path, img, None, None
+
+    def _require_image(self) -> np.ndarray:
+        if self.image_bgr is None:
+            raise ValueError("No image loaded")
+        return self.image_bgr
 
     def render(self, mode: str) -> np.ndarray:
-        return render(self.image_bgr, self.result, mode)
+        """Overlay on the image the result refers to (rectified when enabled)."""
+        base = self.result.processed_bgr if self.result is not None else self._require_image()
+        return render(base, self.result, mode)
+
+    def render_raw(self) -> np.ndarray:
+        return render(self._require_image(), None, "Original")
 
     def save_overlay(self, path: str, mode: str) -> None:
         rgb = self.render(mode)
@@ -43,6 +54,6 @@ class ImageModel:
         r = self.result
         with open(path, "w", newline="") as f:
             wr = csv.writer(f)
-            wr.writerow(["x_px", "y_px", "width_px", "width_mm"])
-            for (x, y), wpx, wmm in zip(r.points_xy, r.widths_px, r.widths_mm):
-                wr.writerow([int(x), int(y), f"{wpx:.2f}", f"{wmm:.4f}"])
+            wr.writerow(["x_px", "y_px", "width_px", "width_px_mask", "width_mm"])
+            for (x, y), wpx, wmk, wmm in zip(r.points_xy, r.widths_px, r.widths_px_mask, r.widths_mm):
+                wr.writerow([int(x), int(y), f"{wpx:.2f}", f"{wmk:.2f}", f"{wmm:.4f}"])
