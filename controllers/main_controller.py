@@ -138,6 +138,8 @@ class MainController(QObject):
         ]
         if "components_before" in info:
             lines.append(f"Components kept:  {info['components_after']} of {info['components_before']}")
+        if "links" in info or "traced" in info:
+            lines.append(f"Gap links:        {info.get('links', 0)}   traced extensions: {info.get('traced', 0)}")
         if info.get("tiles"):
             lines.append(f"Active tiles:     {info['gated_tiles']} of {info['tiles']}")
         for note in info.get("notes", []):

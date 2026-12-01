@@ -17,6 +17,8 @@ from typing import cast
 import cv2
 import numpy as np
 from numpy.typing import NDArray
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import dijkstra
 
 
 def _ridge_response(crop: np.ndarray, sigmas=(1.5, 2.5, 4.0)) -> np.ndarray:
@@ -51,9 +53,56 @@ def ridge_at_points(grey: np.ndarray, pts_xy: np.ndarray, band: int = 512, pad: 
     return out
 
 
+def longest_path(comp: np.ndarray):
+    """Longest geodesic path of one skeleton component (boolean crop).
+
+    Returns (length_px, straightness, end_a_xy, end_b_xy); straightness is the distance between
+    the two ends divided by the path length (1 = straight line). A crack is essentially one long,
+    fairly straight path; texture clutter forms short, branched webs whose longest path is short.
+    """
+    ys, xs = np.nonzero(comp)
+    n = len(xs)
+    if n < 2:
+        return 0.0, 0.0, (0, 0), (0, 0)
+    index = np.full(comp.shape, -1, np.int32)
+    index[ys, xs] = np.arange(n, dtype=np.int32)
+    rows, cols, wts = [], [], []
+    for dy, dx, w in ((0, 1, 1.0), (1, 0, 1.0), (1, 1, 1.4142), (1, -1, 1.4142)):
+        y2, x2 = ys + dy, xs + dx
+        ok = (y2 < comp.shape[0]) & (x2 >= 0) & (x2 < comp.shape[1])
+        a = np.nonzero(ok)[0]
+        b = index[y2[a], x2[a]]
+        keep = b >= 0
+        rows.append(a[keep]); cols.append(b[keep]); wts.append(np.full(int(keep.sum()), w))
+    r, c, w = np.concatenate(rows), np.concatenate(cols), np.concatenate(wts)
+    g = coo_matrix((w, (r, c)), shape=(n, n)).tocsr()
+    d0 = dijkstra(g, directed=False, indices=0)
+    u = int(np.argmax(np.where(np.isfinite(d0), d0, -1)))          # double sweep: far end ...
+    d1 = dijkstra(g, directed=False, indices=u)
+    v = int(np.argmax(np.where(np.isfinite(d1), d1, -1)))          # ... and the opposite far end
+    length = float(d1[v])
+    ends = np.hypot(xs[u] - xs[v], ys[u] - ys[v])
+    return length, float(ends / max(length, 1.0)), (int(xs[u]), int(ys[u])), (int(xs[v]), int(ys[v]))
+
+
+def component_path_stats(skeleton: np.ndarray, labels: np.ndarray, stats: np.ndarray, min_skeleton_px: int = 1):
+    """{label: (path_length, straightness)} for components with enough skeleton pixels."""
+    out = {}
+    count = np.bincount(labels[skeleton], minlength=len(stats))
+    for k in range(1, len(stats)):
+        if count[k] < min_skeleton_px:
+            continue
+        x0, y0, w, h = (int(stats[k, i]) for i in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
+        crop = skeleton[y0:y0 + h, x0:x0 + w] & (labels[y0:y0 + h, x0:x0 + w] == k)
+        length, straight, _, _ = longest_path(crop)
+        out[k] = (length, straight)
+    return out
+
+
 def filter_components(mask: np.ndarray, skeleton: np.ndarray, grey: np.ndarray, *,
                       use_shape: bool, min_length_px: float, min_elongation: float,
-                      max_tortuosity: float, use_ridge: bool, ridge_min: float):
+                      max_tortuosity: float, use_ridge: bool, ridge_min: float,
+                      min_path_px: float = 0.0, min_straightness: float = 0.0):
     """Return (filtered_mask, filtered_skeleton, info)."""
     n, labels_, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
     labels = cast(NDArray[np.int32], labels_)
@@ -77,6 +126,14 @@ def filter_components(mask: np.ndarray, skeleton: np.ndarray, grey: np.ndarray, 
         with np.errstate(divide="ignore", invalid="ignore"):
             mean_ridge = np.where(length > 0, total / length, 0.0)
         keep &= mean_ridge >= ridge_min
+
+    if min_path_px > 0:
+        pstats = component_path_stats(skeleton, labels, stats, int(min_path_px))
+        for k in range(1, n):
+            if keep[k]:
+                length_k, straight_k = pstats.get(k, (0.0, 0.0))
+                if length_k < min_path_px or straight_k < min_straightness:
+                    keep[k] = False
 
     new_mask = keep[labels]
     info = {"components_before": int(n - 1), "components_after": int(keep.sum())}

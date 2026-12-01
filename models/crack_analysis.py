@@ -11,9 +11,11 @@ width at half minimum (FWHM) between the crack floor and the local background.
 from __future__ import annotations
 
 import math
+from typing import cast
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 from scipy.ndimage import map_coordinates, uniform_filter1d
 from scipy.spatial import KDTree
 from skimage.morphology import skeletonize
@@ -180,6 +182,26 @@ def fill_invalid_widths(pts: np.ndarray, widths: np.ndarray, valid: np.ndarray, 
     out = widths.copy()
     out[~valid] = np.median(widths[valid][np.atleast_2d(idx)], axis=1)
     return out
+
+
+def drop_wide_components(skeleton: np.ndarray, pts: np.ndarray, widths: np.ndarray,
+                         widths_mask: np.ndarray, max_width_px: float):
+    """Remove centreline components whose median width exceeds ``max_width_px``.
+
+    Wide dark bands (shadow of a pole, a painted line, a stain) are not cracks, even though
+    they are darker than both of their sides.
+    """
+    n, labels_ = cv2.connectedComponents(skeleton.astype(np.uint8), connectivity=8)
+    labels = cast(NDArray[np.int32], labels_)
+    lab = labels[pts[:, 1], pts[:, 0]]
+    keep_label = np.ones(n, bool)
+    keep_label[0] = False
+    for k in range(1, n):
+        sel = lab == k
+        if sel.any() and np.median(widths[sel]) > max_width_px:
+            keep_label[k] = False
+    keep = keep_label[lab]
+    return pts[keep], widths[keep], widths_mask[keep], keep_label[labels]
 
 
 def draw_width_mask(shape, pts: np.ndarray, widths_px: np.ndarray) -> np.ndarray:

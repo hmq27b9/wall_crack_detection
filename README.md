@@ -11,7 +11,8 @@ address the weaknesses the paper reports (noise, width overestimation, k trade-o
 - `models/`      algorithm + state (no Qt)
     - `mad_segmentation.py`  greyscale, illumination normalisation, tile statistics, thresholds, hysteresis
     - `line_detector.py`     oriented line filter response map (textured surfaces)
-    - `noise_filter.py`      shape descriptors + ridge (line-likeness) filter
+    - `noise_filter.py`      shape descriptors, ridge filter, longest-path analysis
+    - `linking.py`           gap bridging between fragments and tracking of faint extensions
     - `crack_analysis.py`    Laplacian edges, skeleton, spur pruning, mask / sub-pixel (FWHM) widths
     - `geometry.py`          lens-distortion correction, perspective rectification
     - `crack_detector.py`    the pipeline + parameter/result dataclasses
@@ -33,14 +34,27 @@ normal, pinhole pixel size. Disable the extensions below to reproduce it.
 4. Scale: lens-distortion correction and perspective rectification from 4 corners
    of a reference rectangle of known size (pick them on the Scale tab).
 
-## Two detectors
+## Three detectors
 - **Intensity** (paper): thresholds darkness. Best on smooth surfaces where cracks are clearly darker.
 - **Line** (new): thresholds the response of elongated line filters (16 orientations). Use it on
   textured surfaces such as asphalt, where aggregate grains are as dark as the crack. On a
   CrackTree-style asphalt image it recovered the whole crack network where the intensity
   detector found fragments. Large images are analysed at reduced resolution, so very thin
   cracks (1-2 px at full resolution) are better handled by the intensity detector.
-- Choosing a detector in the *Detect* tab loads suitable defaults (the two use different k scales).
+- The line detector is shadow-robust: it requires the crack to be darker than *both* sides (a shadow
+  edge is darker on one side only) and works on log-brightness (a crack inside a shadow keeps its
+  relative contrast). Wide dark bands (e.g. a pole's shadow) are rejected using *Max. crack width*.
+- **Low contrast** (new): for faint cracks that blend into the surface. It is the line detector with
+  longer filters (clutter is short and randomly oriented, a crack is long and smooth) plus *tracking*:
+  from the ends of the main path of each confident fragment it follows the line response while the
+  response stays above the clutter level (default 97th percentile; lower reaches further but may follow
+  texture). It joins faint stretches that plain line mode leaves broken.
+- Choosing a detector in the *Detect* tab loads suitable defaults (the detectors use different k scales).
+  Line defaults: k 3.0 / 5.0, gap bridging 40 px, ridge 4, min. length 50 px (scale the pixel
+  values to your image size).
+- The line response saturates extreme darkness (so black pits cannot dominate) and requires a
+  single dominant orientation (so round pits give ~0). Fragments of one crack are joined when
+  their ends are close and point at each other (*Gap bridging*).
 
 ## Notes
 - k ≤ 2.5: best for 0.1 mm cracks; with hysteresis the extra noise is largely rejected.

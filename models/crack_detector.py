@@ -7,20 +7,23 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from .crack_analysis import (compute_skeleton, draw_width_mask, laplacian_edges,
-                             measure_widths, pixel_size_mm, prune_spurs)
+from .crack_analysis import (compute_skeleton, draw_width_mask, drop_wide_components,
+                             laplacian_edges, measure_widths, pixel_size_mm, prune_spurs)
 from .geometry import rectify_plane, undistort_image, undistort_points
 from .mad_segmentation import (hysteresis, normalise_illumination, segment_cracks,
                                to_greyscale)
-from .line_detector import line_response
+from .linking import link_gaps, trace_extensions
+from .line_detector import line_response, log_encode
 from .noise_filter import filter_components
 
 
 @dataclass
 class DetectionParams:
     # --- detector
-    detector: str = "intensity"       # "intensity" (paper) or "line" (textured surfaces)
-    line_max_width_px: float = 6.0    # widest crack expected, in pixels (line detector)
+    detector: str = "intensity"       # "intensity" (paper), "line" (textured) or "lowcontrast" (faint cracks)
+    line_length_sigma: float = 6.0    # along-line integration length of the line filters (px)
+    line_orientations: int = 16
+    line_max_width_px: float = 5.0    # widest crack expected (px); wider bands are rejected (line detector)
     # --- MAD segmentation
     k: float = 2.5                    # loose / single threshold factor (paper: 2.0-3.5)
     use_hysteresis: bool = True       # strict seeds + loose growth
@@ -42,6 +45,9 @@ class DetectionParams:
     ridge_min: float = 6.0            # grey levels
     # --- width
     prune_spur_px: int = 8            # remove skeleton branches shorter than this
+    link_gap_px: float = 0.0          # bridge gaps between aligned fragments up to this length (0 = off)
+    track_max_px: float = 0.0         # trace faint extensions from fragment ends up to this length (0 = off)
+    track_percentile: float = 97.0    # response percentile the tracked path must sustain (higher = stricter)
     subpixel_width: bool = True
     min_profile_contrast: float = 8.0
     cal_a: float = 1.0                # width_mm_final = a * width_mm + b
@@ -121,16 +127,25 @@ class CrackDetector:
         grey = to_greyscale(img)
         if valid is not None and valid.any() and not valid.all():
             grey[~valid] = np.uint8(np.median(grey[valid]))   # keep warp borders from skewing statistics
-        if p.normalise_illumination:
-            grey = normalise_illumination(grey, p.illumination_sigma_px)
-            notes.append("illumination normalised")
-
-        line_mode = p.detector == "line"
+        line_mode = p.detector in ("line", "lowcontrast")
         if line_mode:
-            # segment the line-response map (negated, so the same "dark outlier" logic applies)
-            signal = -line_response(grey, p.line_max_width_px)
-            notes.append("line detector")
+            # log domain handles shadows and shading, so no additive normalisation here;
+            # `profile` is the image used for thresholding, width profiles and the ridge test
+            profile = log_encode(grey)
+            low = p.detector == "lowcontrast"
+            # the low-contrast detector integrates over a longer stretch of the line: clutter (short,
+            # randomly oriented) averages out much faster than a long smooth crack does
+            length = max(p.line_length_sigma, 14.0) if low else p.line_length_sigma
+            orient = max(p.line_orientations, 24) if low else p.line_orientations
+            response = line_response(profile, p.line_max_width_px, orient, length_sigma=length)
+            signal = -response
+            notes.append("low-contrast line detector" if low else "line detector (log domain, two-sided)")
         else:
+            response = None
+            if p.normalise_illumination:
+                grey = normalise_illumination(grey, p.illumination_sigma_px)
+                notes.append("illumination normalised")
+            profile = grey
             signal = grey
         seg = segment_cracks(
             signal, p.k, p.k_strict if p.use_hysteresis else None, p.tile_size, p.tile_overlap,
@@ -146,17 +161,26 @@ class CrackDetector:
 
         skeleton = prune_spurs(compute_skeleton(mask), p.prune_spur_px)
         info = {"tiles": seg.n_tiles, "gated_tiles": seg.n_gated_tiles, "notes": notes}
+        if p.link_gap_px > 0:
+            mask, skeleton, n_links = link_gaps(mask, skeleton, p.link_gap_px)
+            info["links"] = n_links
+        if p.track_max_px > 0 and response is not None:
+            mask, skeleton, n_traced = trace_extensions(response, mask, skeleton, p.track_max_px, p.track_percentile)
+            info["traced"] = n_traced
         if p.use_shape_filter or p.use_ridge_filter:
             mask, skeleton, finfo = filter_components(
-                mask, skeleton, grey, use_shape=p.use_shape_filter, min_length_px=p.min_length_px,
+                mask, skeleton, profile, use_shape=p.use_shape_filter, min_length_px=p.min_length_px,
                 min_elongation=p.min_elongation, max_tortuosity=p.max_tortuosity,
                 use_ridge=p.use_ridge_filter, ridge_min=p.ridge_min)
             info.update(finfo)
 
         pts, widths, widths_mask = measure_widths(
-            mask, skeleton, grey, p.subpixel_width or line_mode, p.min_profile_contrast,
+            mask, skeleton, profile, p.subpixel_width or line_mode, p.min_profile_contrast,
             assumed_width_px=p.line_max_width_px if line_mode else None)
         if line_mode:
+            if len(pts):
+                pts, widths, widths_mask, skeleton = drop_wide_components(
+                    skeleton, pts, widths, widths_mask, p.line_max_width_px)
             mask = draw_width_mask(mask.shape, pts, widths)   # mask consistent with measured widths
         edges = laplacian_edges(mask)
 

@@ -134,12 +134,15 @@ class MainWindow(QMainWindow):
         w = QWidget()
         f = QFormLayout(w)
         self.cmb_detector = QComboBox()
-        self.cmb_detector.addItems(["Intensity (paper, smooth surfaces)", "Line (textured: asphalt, rough concrete)"])
+        self.cmb_detector.addItems(["Intensity (paper, smooth surfaces)", "Line (textured: asphalt, rough concrete)",
+                                    "Low contrast (faint cracks that blend in)"])
         self.cmb_detector.setToolTip("Intensity: threshold darkness (the paper's method).\n"
                                      "Line: threshold the response of elongated line filters; use when the surface\n"
-                                     "texture is as dark as the crack. Selecting a mode loads suitable defaults.")
+                                     "texture is as dark as the crack.\n"
+                                     "Low contrast: line detector with longer filters plus tracking of faint\n"
+                                     "extensions from confident stretches. Selecting a mode loads suitable defaults.")
         self.cmb_detector.currentIndexChanged.connect(self._on_detector_changed)
-        self.sp_linew = _dspin(2.0, 60.0, 6.0, 1.0, 1, " px", "Widest crack expected, in pixels (line detector).\nLarge images are analysed at reduced resolution.")
+        self.sp_linew = _dspin(2.0, 60.0, 5.0, 1.0, 1, " px", "Widest crack expected, in pixels (line detector).\nComponents that are wider than this on average are rejected as bands\n(shadow of a pole, painted line). Large images are analysed at reduced resolution.")
         self.sp_k = _dspin(1.0, 12.0, 2.5, tip="Loose threshold: T = median - k·MAD.\nLow k = sensitive (finds 0.1 mm cracks), more noise.")
         self.chk_hyst = _check("Hysteresis (strict seeds + loose growth)", True,
                                "Keep loose-threshold regions only if they contain a pixel found with the strict k.\n"
@@ -149,7 +152,7 @@ class MainWindow(QMainWindow):
                                "Use the MAD of the below-median half only; robust to skewed concrete textures.")
         self.sp_tile = _ispin(32, 1024, 224, " px")
         self.sp_overlap = _ispin(0, 75, 50, " %", "Tile overlap. Thresholds are interpolated between tile centres, so there are no seams.")
-        self.chk_illum = _check("Normalise illumination", True, "Remove shading and soft shadows before thresholding.")
+        self.chk_illum = _check("Normalise illumination", True, "Remove shading and soft shadows before thresholding.\n(Intensity detector only; the line detector works in the log domain.)")
         self.sp_illum = _dspin(20, 1000, 150, 10, 0, " px", "Scale of the background estimate; larger than the widest crack.")
         f.addRow(self._section("Detector"))
         f.addRow(self.cmb_detector)
@@ -177,6 +180,16 @@ class MainWindow(QMainWindow):
         self.sp_minlen = _ispin(2, 2000, 20, " px", "Minimum skeleton length (crack length).")
         self.sp_elong = _dspin(0.0, 100.0, 5.0, 0.5, 1, "", "Elongation = length² / area  (≈ length / mean width).")
         self.sp_tort = _dspin(1.0, 50.0, 8.0, 0.5, 1, "", "Tortuosity = skeleton length / bounding-box diagonal.")
+        self.sp_link = _dspin(0.0, 200.0, 0.0, 5.0, 0, " px",
+                              "Bridge gaps between crack fragments whose ends point at each other\n"
+                              "(0 = off). Faint stretches otherwise break one crack into pieces that\n"
+                              "are each too short to pass the length filter.")
+        self.sp_track = _dspin(0.0, 600.0, 0.0, 10.0, 0, " px",
+                               "Extend crack ends by following the line response while it stays above the\n"
+                               "clutter level (0 = off). Finds faint continuations of confident stretches.")
+        self.sp_trackpct = _dspin(80.0, 99.9, 97.0, 0.5, 1, " %",
+                                  "Response percentile that the tracked path must sustain.\n"
+                                  "Lower = reaches further but may follow texture.")
         self.chk_ridge = _check("Ridge (line-likeness) filter", True,
                                 "Reject components whose centreline is not a dark line (Hessian-based).")
         self.sp_ridge = _dspin(0.0, 100.0, 6.0, 0.5, 1, " gl", "Minimum mean line contrast (grey levels) along the centreline.")
@@ -184,6 +197,11 @@ class MainWindow(QMainWindow):
         f.addRow(self.chk_gate)
         f.addRow("Gate k", self.sp_gatek)
         f.addRow("Min. dark pixels", self.sp_gatepx)
+        f.addRow(self._section("Gap bridging"))
+        f.addRow("Max. gap", self.sp_link)
+        f.addRow(self._section("Tracking"))
+        f.addRow("Max. extension", self.sp_track)
+        f.addRow("Strictness", self.sp_trackpct)
         f.addRow(self._section("Shape descriptors"))
         f.addRow(self.chk_shape)
         f.addRow("Min. length", self.sp_minlen)
@@ -262,15 +280,24 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- slots
     def _on_detector_changed(self, index: int) -> None:
-        line = index == 1
+        line = index in (1, 2)
+        low = index == 2
         self.sp_linew.setEnabled(line)
         # the line response has a different scale than raw intensity -> load matching defaults
-        self.sp_k.setValue(4.0 if line else 2.5)
-        self.sp_kstrict.setValue(7.0 if line else 3.5)
-        self.sp_minlen.setValue(30 if line else 20)
+        self.sp_k.setValue(3.0 if line else 2.5)
+        self.sp_kstrict.setValue(5.0 if line else 3.5)
+        self.sp_link.setValue(40.0 if line else 0.0)
+        self.sp_track.setValue(150.0 if low else 0.0)
+        self.sp_trackpct.setValue(97.0)
+        self.sp_minlen.setValue(50 if line else 20)
+        self.sp_ridge.setValue(4.0 if line else 6.0)
         self.sp_contrast.setValue(6.0 if line else 8.0)
-        self._status("Line detector: defaults loaded (k 4.0 / 7.0, min. length 30)." if line
-                                     else "Intensity detector: defaults loaded (k 2.5 / 3.5).")
+        self.chk_illum.setEnabled(not line)      # the line detectors work in the log domain instead
+        self.sp_illum.setEnabled(not line)
+        names = ("Intensity detector: defaults loaded (k 2.5 / 3.5).",
+                 "Line detector: defaults loaded (k 3.0 / 5.0, gap 40, ridge 4, min. length 50).",
+                 "Low-contrast detector: defaults loaded (k 3.0 / 5.0, gap 40, tracking 150 px @ 97 %).")
+        self._status(names[index])
 
     def _refresh_scale_enabled(self) -> None:
         manual = self.chk_manual.isChecked()
@@ -298,7 +325,7 @@ class MainWindow(QMainWindow):
     def get_params(self) -> dict:
         """Keys match DetectionParams fields (except perspective_corners)."""
         return dict(
-            detector="line" if self.cmb_detector.currentIndex() == 1 else "intensity",
+            detector=("intensity", "line", "lowcontrast")[self.cmb_detector.currentIndex()],
             line_max_width_px=self.sp_linew.value(),
             k=self.sp_k.value(), use_hysteresis=self.chk_hyst.isChecked(),
             k_strict=self.sp_kstrict.value(), double_mad=self.chk_dmad.isChecked(),
@@ -310,7 +337,8 @@ class MainWindow(QMainWindow):
             use_shape_filter=self.chk_shape.isChecked(), min_length_px=self.sp_minlen.value(),
             min_elongation=self.sp_elong.value(), max_tortuosity=self.sp_tort.value(),
             use_ridge_filter=self.chk_ridge.isChecked(), ridge_min=self.sp_ridge.value(),
-            prune_spur_px=self.sp_prune.value(), subpixel_width=self.chk_sub.isChecked(), min_profile_contrast=self.sp_contrast.value(),
+            prune_spur_px=self.sp_prune.value(), link_gap_px=self.sp_link.value(),
+            track_max_px=self.sp_track.value(), track_percentile=self.sp_trackpct.value(), subpixel_width=self.chk_sub.isChecked(), min_profile_contrast=self.sp_contrast.value(),
             cal_a=self.sp_cala.value(), cal_b=self.sp_calb.value(),
             use_manual_pixel_size=self.chk_manual.isChecked(), manual_pixel_size_mm=self.sp_mm.value(),
             distance_m=self.sp_dist.value(), angle_of_view_deg=self.sp_aov.value(),
